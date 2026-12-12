@@ -354,14 +354,19 @@ function renderOrderCard(order) {
 
   // Table number for dine-in (check both possible field names)
   const tableNum = order.table_number || order.table || '';
-  const tableBadge = (order.order_type === 'dinein' && tableNum)
-    ? `<span style="background:#2D2A26;color:#D4A574;padding:2px 8px;border-radius:4px;font-size:14px;font-weight:700;margin-left:6px;">🪑 桌${tableNum}</span>`
-    : '';
+  const tableMissing = order.order_type === 'dinein' && !tableNum;
+  const tableBadge = tableMissing
+    ? `<span style="background:#FDECEA;color:#C62828;padding:2px 8px;border-radius:4px;font-size:12px;font-weight:700;margin-left:6px;">⚠️ 桌号缺失</span>`
+    : (order.order_type === 'dinein' && tableNum)
+      ? `<span style="background:#2D2A26;color:#D4A574;padding:2px 8px;border-radius:4px;font-size:14px;font-weight:700;margin-left:6px;">🪑 桌${tableNum}</span>`
+      : '';
 
   // Table & guest info (dine-in)
   let metaHTML = '';
   if (order.order_type === 'dinein') {
-    if (tableNum) {
+    if (tableMissing) {
+      metaHTML += `<span class="order-card__meta-item" style="color:#C62828;font-weight:700;">⚠️ 桌号缺失，请核对顾客所在桌子</span>`;
+    } else if (tableNum) {
       metaHTML += `<span class="order-card__meta-item">🪑 桌号: <b>${tableNum}</b></span>`;
     }
     if (order.guest_count) {

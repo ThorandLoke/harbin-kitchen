@@ -12,6 +12,7 @@ let pendingPreorderItem = null; // { itemId, categoryId }
 let currentOrderId   = null;   // null = 新订单；非null = 合并到已有订单 (Supabase id)
 let currentOrderNumber = null;   // 合并时保留原订单号，避免重复生成
 let pendingMergeOrder = null; // 弹窗时暂存已有订单信息
+let currentTableNumber = '';   // 当前堂食桌号：扫码/草稿恢复时同步，提交时兜底，防止刷新后丢失
 
 // ── Real-time Shared Cart (Draft Order) ──
 let currentDraftOrderId = null; // Supabase id of the draft order
@@ -36,6 +37,9 @@ document.addEventListener('DOMContentLoaded', async () => {
   const savedDraftTable = localStorage.getItem('harbin_draft_table');
   if (savedDraftId && savedDraftTable && !urlType) {
     console.log('[App] Rejoining saved draft for table', savedDraftTable);
+    // 刷新/恢复页面时 URL 参数已被清掉，必须把 localStorage 里的桌号填回输入框
+    currentTableNumber = String(savedDraftTable);
+    document.getElementById('table-number').value = currentTableNumber;
     try { await joinOrCreateDraftOrder(savedDraftTable); } catch (e) { console.warn('[App] joinOrCreateDraftOrder failed:', e); }
     try {
       const existing = await checkExistingOrderForTable(savedDraftTable);
@@ -56,7 +60,8 @@ document.addEventListener('DOMContentLoaded', async () => {
 
   if (urlType === 'dinein' && urlTable) {
     // QR scan: first join or create a draft order (shared cart)
-    document.getElementById('table-number').value = urlTable;
+    currentTableNumber = String(urlTable);
+    document.getElementById('table-number').value = currentTableNumber;
     try {
       await joinOrCreateDraftOrder(urlTable);
     } catch (e) {
@@ -776,6 +781,7 @@ function goToWelcome() {
   currentDraftOrderId = null;
   localStorage.removeItem('harbin_draft_order_id');
   localStorage.removeItem('harbin_draft_table');
+  currentTableNumber = '';
   document.getElementById('table-number').value = '';
 
   // Show welcome page
@@ -1006,9 +1012,18 @@ async function submitOrder(e) {
   const phone = document.getElementById('cust-phone').value.trim();
   const pickupTime = document.getElementById('pickup-time').value;
   const notes = document.getElementById('cust-notes').value.trim();
-  const tableNum = document.getElementById('table-number').value.trim();
+  // 输入框为空时用内存中的桌号兜底（刷新/恢复草稿后 input 可能尚未回填）
+  const tableNum = (document.getElementById('table-number').value.trim() || currentTableNumber || '').trim();
   const guestCount = document.getElementById('guest-count').value.trim();
   const type = getOrderType();
+
+  // 堂食订单必须有桌号，否则后台无法定位桌子——直接阻止提交
+  if (type === 'dinein' && !tableNum) {
+    document.getElementById('checkout-error').textContent = currentLang === 'zh'
+      ? '请填写桌号后再提交'
+      : 'Udfyld venligst bordnummer før bestilling';
+    return;
+  }
 
   if (type === 'takeaway' && !name) {
     document.getElementById('checkout-error').textContent =
@@ -1133,6 +1148,7 @@ async function submitOrder(e) {
   currentDraftOrderId = null;
   localStorage.removeItem('harbin_draft_order_id');
   localStorage.removeItem('harbin_draft_table');
+  currentTableNumber = '';
 
   showOrderConfirmation(order);
 }
@@ -1258,7 +1274,8 @@ async function submitOrderToSupabase(order) {
       .update({
         order_number: order.orderNumber,
         order_type: order.orderType,
-        table_number: order.table_number || null,
+        // 桌号非空才更新，避免输入框异常时把草稿里已有的桌号覆盖成 null
+        ...(order.table_number ? { table_number: order.table_number } : {}),
         guest_count: order.guestCount,
         customer_name: order.customer.name || ('Bord ' + (order.table_number || '')),
         customer_phone: order.customer.phone || null,
@@ -1428,7 +1445,9 @@ function mergeChooseAdd() {
   const existing = pendingMergeOrder;
   currentOrderId = existing.id;
   currentOrderNumber = existing.order_number;
-  document.getElementById('table-number').value = existing.table_number || '';
+  // 已有订单桌号可能为空，优先保留扫码/草稿恢复时已知的桌号
+  currentTableNumber = String(currentTableNumber || existing.table_number || '');
+  document.getElementById('table-number').value = currentTableNumber;
   loadExistingOrderIntoCart(existing);
   selectOrderType('dinein', true);
   updateCartBar();
@@ -1444,7 +1463,8 @@ function mergeChooseNew() {
   currentOrderNumber = null;
   const params = new URLSearchParams(window.location.search);
   const urlTable = params.get('table');
-  document.getElementById('table-number').value = urlTable || '';
+  currentTableNumber = String(currentTableNumber || urlTable || '');
+  document.getElementById('table-number').value = currentTableNumber;
   selectOrderType('dinein', true);
   window.history.replaceState({}, '', window.location.pathname);
 }
@@ -1474,6 +1494,10 @@ function loadExistingOrderIntoCart(existingOrder) {
  * Sets up Realtime subscription for cart sync.
  */
 async function joinOrCreateDraftOrder(tableNumber) {
+  // 所有入口（扫码、刷新恢复、重新加入草稿）统一回填桌号
+  currentTableNumber = String(tableNumber || '');
+  document.getElementById('table-number').value = currentTableNumber;
+
   if (typeof SUPABASE_URL === 'undefined' || !SUPABASE_URL || SUPABASE_URL.includes('YOUR_')) {
     // Supabase not configured, skip draft (use local cart only)
     selectOrderType('dinein', true);
@@ -1493,7 +1517,7 @@ async function joinOrCreateDraftOrder(tableNumber) {
     const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000).toISOString();
     const { data, error } = await client
       .from('orders')
-      .select('id, order_number, items')
+      .select('id, order_number, items, table_number')
       .eq('table_number', String(tableNumber))
       .eq('status', 'draft')
       .gte('updated_at', oneHourAgo)
@@ -1507,11 +1531,14 @@ async function joinOrCreateDraftOrder(tableNumber) {
     }
 
     if (data && data.length > 0) {
-      // Draft exists — join it
+      // Draft exists — join it. 优先使用 draft 记录里的桌号，防止调用方传错
+      const resolvedTable = String(data[0].table_number || tableNumber || '');
+      currentTableNumber = resolvedTable;
+      document.getElementById('table-number').value = resolvedTable;
       currentDraftOrderId = data[0].id;
       currentOrderNumber = data[0].order_number;
       localStorage.setItem('harbin_draft_order_id', currentDraftOrderId);
-      localStorage.setItem('harbin_draft_table', tableNumber);
+      localStorage.setItem('harbin_draft_table', resolvedTable);
       console.log('[joinOrCreateDraft] Joined existing draft:', data[0].order_number, 'draft ID:', data[0].id, 'updated_at:', data[0].updated_at);
 
       // Load draft items into local cart

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'harbin-kitchen-v60';
+const CACHE_NAME = 'harbin-kitchen-v61';
 const ASSETS = [
   '/',
   '/index.html',
